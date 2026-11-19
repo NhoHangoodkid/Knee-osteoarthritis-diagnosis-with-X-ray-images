@@ -1,0 +1,48 @@
+path: 'D:\Studying\Knee osteoarthritis diagnosis with X-ray images\src\Segmentation\data_segmentation'
+
+train: train/images
+val: val/images
+test: test/images
+
+names:
+  0: femur
+  1: tibia
+
+model: yolo11n-seg.pt
+train_args: 
+  epochs: 40
+  imgsz: 512
+  batch : 4
+  device: 0
+  workers: 0
+  
+  optimizer: AdamW
+  lr0 : 0.001
+  lrf: 0.01
+  weight_decay: 0.0005
+  warmup_epochs: 3
+
+  box: 7.5
+  cls: 0.5
+  dfl: 1.5
+  
+
+  patience: 10
+  amp: true
+  seed: 42
+
+  degrees: 3.0
+  translate: 0.05
+  scale: 0.1
+  fliplr: 0.5
+  flipud: 0.0
+  mosaic: 0.0
+  mixup: 0.0
+
+  save: true
+  save_period: 10
+  plots: true
+  verbose: true
+  project: 'D:\Studying\Knee osteoarthritis diagnosis with X-ray images\src\Segmentation\runs'
+  name: finetune_yolo11n_seg
+  exist_ok: false
