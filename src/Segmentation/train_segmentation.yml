@@ -10,7 +10,7 @@ names:
 
 model: yolo11n-seg.pt
 train_args: 
-  epochs: 40
+  epochs: 120
   imgsz: 512
   batch : 4
   device: 0
@@ -27,7 +27,7 @@ train_args:
   dfl: 1.5
   
 
-  patience: 10
+  patience: 30
   amp: true
   seed: 42
 
@@ -44,5 +44,5 @@ train_args:
   plots: true
   verbose: true
   project: 'D:\Studying\Knee osteoarthritis diagnosis with X-ray images\src\Segmentation\runs'
-  name: finetune_yolo11n_seg
+  name: finetune_yolo11n_seg_2
   exist_ok: false

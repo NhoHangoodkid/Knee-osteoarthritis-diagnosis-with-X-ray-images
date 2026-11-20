@@ -1,3 +1,8 @@
 *.png
 *.zip
 *.venv
+*.pdf
+*.txt
+*.json
+*.pt
+*.jpg
