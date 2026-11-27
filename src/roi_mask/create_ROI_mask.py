@@ -1,0 +1,170 @@
+"""This script create ROI mask for GAN tasks."""
+
+from ultralytics import YOLO
+import cv2
+from pathlib import Path
+import numpy as np
+
+model_path = Path(__file__).resolve().parents[1] / "Segmentation" / "runs" / "finetune_yolo11n_seg-2" / "weights" / "best.pt"
+data_dir = Path(__file__).resolve().parents[2] / "Data"
+
+model = YOLO(model_path)
+
+def segment_image(image_dir, model, confidence):
+    """This function calls a segmentation model to segment an image."""
+
+    if model is None:
+        raise ValueError("Model has to be selected.")
+    if image_dir is None:
+        raise ValueError("Image path must be provided.")
+
+    image = cv2.imread(str(image_dir))
+    if image is None:
+        raise FileNotFoundError(f"Could not read image: {image_dir}")
+
+    results = model.predict(source = image, conf = confidence, verbose = False)
+    result = results[0]
+
+    if result.boxes is None or result.masks is None:
+        raise ValueError("The model did not return segmentation masks.")
+
+    return image, result
+
+
+def create_binary_mask(image, result):
+    """This function creates binary mask, preparing for finding contour task later."""
+    height, width = image.shape[:2]
+    # Create zero mask
+    femur_mask = np.zeros((height, width), dtype = np.uint8)
+    tibia_mask = np.zeros((height, width), dtype = np.uint8)
+
+    # Reverse the mapping
+    names = result.names
+    if not isinstance(names, dict):
+        names = dict(enumerate(names))
+    class_ids = {class_name.strip().lower(): int(class_id) for class_id, class_name in names.items()}
+
+    if "femur" not in class_ids or "tibia" not in class_ids:
+        raise ValueError(f"Model classes must include femur and tibia; got {names}.")
+
+    # Merge the mask in to the corresponding one.
+    for class_tensor, mask_tensor in zip(result.boxes.cls, result.masks.data):
+        class_id = int(class_tensor.item())
+
+        mask = mask_tensor.detach().cpu().numpy()
+        binary_mask = (mask > 0.5).astype(np.uint8) * 255
+
+        if binary_mask.shape != (height, width):
+            binary_mask = cv2.resize(
+                        binary_mask,
+                        (width, height),
+                        interpolation = cv2.INTER_NEAREST
+                        )
+
+        if class_id == class_ids["femur"]:
+            femur_mask = np.maximum(femur_mask, binary_mask)
+        elif class_id == class_ids["tibia"]:
+            tibia_mask = np.maximum(tibia_mask, binary_mask)
+        else:
+            raise ValueError(f"Unexpected model class ID: {class_id}")
+
+    if not np.any(femur_mask) or not np.any(tibia_mask):
+        raise ValueError("The model must detect both femur and tibia.")
+
+    return femur_mask, tibia_mask
+
+def extract_contours(femur_mask, tibia_mask):
+    """Extract contours from masks. The algorithm stands behind cv2.findContours is Suzuki Algorithm"""
+    femur_contours, _ = cv2.findContours(
+        femur_mask.copy(),
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_NONE,
+    )
+    tibia_contours, _ = cv2.findContours(
+        tibia_mask.copy(),
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_NONE,
+    )
+
+    if not femur_contours or not tibia_contours:
+        raise ValueError("Could not find contours for both bones.")
+
+    return femur_contours, tibia_contours
+
+def select_joint_facing_points(femur_contours, tibia_contours):
+    """Select points from the largest femur and tibia contours.
+    Splits each contour at its mean y-coordinate. Keeps femur points with
+    y <= mean and tibia points with y >= mean."""
+    femur_contour = max(femur_contours, key = cv2.contourArea)
+    tibia_contour = max(tibia_contours, key = cv2.contourArea)
+
+    femur_points = femur_contour.reshape(-1, 2)
+    tibia_points = tibia_contour.reshape(-1, 2)
+
+    femur_mean_y = femur_points[:, 1].mean()
+    tibia_mean_y = tibia_points[:, 1].mean()
+
+    femur_joint_points = femur_points[femur_points[:, 1] <= femur_mean_y]
+    tibia_joint_points = tibia_points[tibia_points[:, 1] >= tibia_mean_y]
+
+    return femur_joint_points, tibia_joint_points
+
+
+def draw_joint_contours(image_shape, femur_points, tibia_points):
+    """Draw the selected open contours on a black binary canvas."""
+    height, width = image_shape[:2]
+    contour_mask = np.zeros((height, width), dtype = np.uint8)
+
+    if femur_points.size == 0 or tibia_points.size == 0:
+        raise ValueError("Joint-facing contour points cannot be empty.")
+
+    cv2.polylines(
+        contour_mask,
+        [femur_points.astype(np.int32).reshape(-1, 1, 2)],
+        isClosed = False,
+        color = 255,
+        thickness = 1,
+    )
+    cv2.polylines(
+        contour_mask,
+        [tibia_points.astype(np.int32).reshape(-1, 1, 2)],
+        isClosed = False,
+        color = 255,
+        thickness = 1,
+    )
+
+    return contour_mask
+
+def dilate_contour_mask(contour_mask, kernel_size):
+    """Expand the white contour lines in a binary mask."""
+    if kernel_size <= 0 or kernel_size % 2 == 0:
+        raise ValueError("kernel_size must be a positive odd number.")
+
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (kernel_size, kernel_size),
+    )
+    return cv2.dilate(contour_mask, kernel, iterations = 1)
+
+def blur_contour_mask(dilated_mask, blur_kernel_size, sigma):
+    """Apply Gaussian blur to soften the edges of a dilated mask."""
+    if blur_kernel_size <= 0 or blur_kernel_size % 2 == 0:
+        raise ValueError("blur_kernel_size must be a positive odd number.")
+    if sigma <= 0:
+        raise ValueError("sigma must be positive.")
+
+    return cv2.GaussianBlur(
+        dilated_mask,
+        (blur_kernel_size, blur_kernel_size),
+        sigmaX = sigma,
+    )
+
+def apply_roi_mask(image, soft_mask):
+    if image.shape[:2] != soft_mask.shape:
+        raise ValueError("Image and ROI mask dimensions must match.")
+
+    image_float = image.astype(np.float32) / 255.0
+    mask_float = soft_mask.astype(np.float32) / 255.0
+
+    masked_image = image_float * (1.0 - mask_float[..., np.newaxis])
+    return np.clip(masked_image * 255.0, 0, 255).astype(np.uint8)
