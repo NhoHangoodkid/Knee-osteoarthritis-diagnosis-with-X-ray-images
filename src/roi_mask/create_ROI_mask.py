@@ -78,12 +78,12 @@ def extract_contours(femur_mask, tibia_mask):
     femur_contours, _ = cv2.findContours(
         femur_mask.copy(),
         cv2.RETR_EXTERNAL,
-        cv2.CHAIN_APPROX_NONE,
+        cv2.CHAIN_APPROX_NONE
     )
     tibia_contours, _ = cv2.findContours(
         tibia_mask.copy(),
         cv2.RETR_EXTERNAL,
-        cv2.CHAIN_APPROX_NONE,
+        cv2.CHAIN_APPROX_NONE
     )
 
     if not femur_contours or not tibia_contours:
@@ -91,10 +91,23 @@ def extract_contours(femur_mask, tibia_mask):
 
     return femur_contours, tibia_contours
 
+def select_contiguous_segments(contour, selected):
+    """Split selected contour points into connected segments."""
+    points = contour.reshape(-1, 2)
+    indices = np.flatnonzero(selected)
+    if indices.size == 0:
+        return []
+
+    segments = np.split(indices, np.where(np.diff(indices) > 1)[0] + 1)
+    if (len(segments) > 1 and segments[0][0] == 0 and segments[-1][-1] == len(points) - 1):
+        # The contour is cyclic, so join the selected tail and head in contour order.
+        segments = [np.concatenate((segments[-1], segments[0])), *segments[1:-1]]
+
+    return [points[segment] for segment in segments if len(segment) > 1]
+
+
 def select_joint_facing_points(femur_contours, tibia_contours):
-    """Select points from the largest femur and tibia contours.
-    Splits each contour at its mean y-coordinate. Keeps femur points with
-    y <= mean and tibia points with y >= mean."""
+    """Select the contour halves facing the knee-joint gap."""
     femur_contour = max(femur_contours, key = cv2.contourArea)
     tibia_contour = max(tibia_contours, key = cv2.contourArea)
 
@@ -104,34 +117,28 @@ def select_joint_facing_points(femur_contours, tibia_contours):
     femur_mean_y = femur_points[:, 1].mean()
     tibia_mean_y = tibia_points[:, 1].mean()
 
-    femur_joint_points = femur_points[femur_points[:, 1] <= femur_mean_y]
-    tibia_joint_points = tibia_points[tibia_points[:, 1] >= tibia_mean_y]
+    femur_segments = select_contiguous_segments(femur_contour, femur_points[:, 1] >= femur_mean_y)
+    tibia_segments = select_contiguous_segments(tibia_contour, tibia_points[:, 1] <= tibia_mean_y)
 
-    return femur_joint_points, tibia_joint_points
+    return femur_segments, tibia_segments
 
 
-def draw_joint_contours(image_shape, femur_points, tibia_points):
+def draw_joint_contours(image_shape, femur_segments, tibia_segments):
     """Draw the selected open contours on a black binary canvas."""
     height, width = image_shape[:2]
     contour_mask = np.zeros((height, width), dtype = np.uint8)
 
-    if femur_points.size == 0 or tibia_points.size == 0:
+    if not femur_segments or not tibia_segments:
         raise ValueError("Joint-facing contour points cannot be empty.")
 
-    cv2.polylines(
-        contour_mask,
-        [femur_points.astype(np.int32).reshape(-1, 1, 2)],
-        isClosed = False,
-        color = 255,
-        thickness = 1,
-    )
-    cv2.polylines(
-        contour_mask,
-        [tibia_points.astype(np.int32).reshape(-1, 1, 2)],
-        isClosed = False,
-        color = 255,
-        thickness = 1,
-    )
+    for segment in (*femur_segments, *tibia_segments):
+        cv2.polylines(
+            contour_mask,
+            [segment.astype(np.int32).reshape(-1, 1, 2)],
+            isClosed=False,
+            color = 255,
+            thickness = 1
+        )
 
     return contour_mask
 
@@ -160,11 +167,13 @@ def blur_contour_mask(dilated_mask, blur_kernel_size, sigma):
     )
 
 def apply_roi_mask(image, soft_mask):
+    """Blend the ROI toward white while preserving the unmasked image."""
     if image.shape[:2] != soft_mask.shape:
         raise ValueError("Image and ROI mask dimensions must match.")
 
     image_float = image.astype(np.float32) / 255.0
     mask_float = soft_mask.astype(np.float32) / 255.0
 
-    masked_image = image_float * (1.0 - mask_float[..., np.newaxis])
+    mask_float = mask_float[..., np.newaxis]
+    masked_image = image_float * (1.0 - mask_float) + mask_float
     return np.clip(masked_image * 255.0, 0, 255).astype(np.uint8)
