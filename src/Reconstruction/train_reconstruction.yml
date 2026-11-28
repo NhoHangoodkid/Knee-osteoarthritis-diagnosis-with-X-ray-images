@@ -1,0 +1,13 @@
+data_dir: Data_GAN
+output_dir: runs/unet_reconstruction_224
+
+image_size: 224
+batch_size: 4
+workers: 0
+epochs: 150
+lr: 0.0002
+roi_loss_weight: 3.0
+base_channels: 32
+patience: 30
+log_every: 20
+seed: 42
