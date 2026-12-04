@@ -1,0 +1,37 @@
+data:
+  # Source images are matched by filename to KL-grade folders in Data.
+  image_root: ../Segmentation/data_segmentation
+  kl_label_root: ../../Data
+  splits:
+    train: train
+    val: val
+    test: test
+  classes:
+    - "0"
+    - "1"
+    - "2"
+    - "3"
+    - "4"
+
+model:
+  architecture: vit_b_16
+  pretrained: true
+  weights: IMAGENET1K_V1
+  image_size: 224
+
+training:
+  epochs: 15
+  batch_size: 16
+  patience: 5
+  learning_rate: 0.00003
+  weight_decay: 0.0001
+  num_workers: 0
+  seed: 42
+  amp: true
+  class_weighted_loss: true
+  class_weight_multipliers:
+    "1": 1.5
+  selection_metric: balanced_accuracy
+
+output:
+  directory: runs/vit_b_16_kl_v2
