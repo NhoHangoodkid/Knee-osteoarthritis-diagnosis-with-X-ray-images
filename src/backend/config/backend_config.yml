@@ -1,0 +1,19 @@
+models:
+  classifier_checkpoint: src/classifier/runs/vit_b_16_kl_v2/best.pt
+  segmentation_checkpoint: src/Segmentation/runs/finetune_yolo11n_seg-2/weights/best.pt
+  reconstruction_checkpoint: src/Reconstruction/runs/unet_reconstruction_224/best.pt
+  onnx_model_dir: src/backend/models/onnx
+
+inference:
+  engine: auto
+  onnx_intra_op_threads: 0
+  device: auto
+  max_upload_mb: 15
+  max_image_pixels: 25000000
+  segmentation_confidence: 0.25
+  segmentation_image_size: 512
+  roi_dilation_kernel: 41
+  roi_blur_kernel: 31
+  roi_blur_sigma: 7.0
+  preview_max_side: 1400
+  preview_jpeg_quality: 88
