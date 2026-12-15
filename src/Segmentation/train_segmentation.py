@@ -12,7 +12,7 @@ def load_config(config_path):
 
     if isinstance(config, dict) is False:
         raise ValueError("Config must not be emptied.")
-    required_keys = ["path", "train", "val", "test", "names", "model", "train_args"]
+    required_keys = ["train", "val", "test", "names", "model", "train_args"]
 
     missing_keys = []
 
@@ -42,6 +42,12 @@ def load_model(config):
 def train(model, config, config_path, device):
     train_args = dict(config["train_args"])
     train_args["device"] = device
+    if "project" in train_args:
+        project_dir = Path(train_args["project"])
+        if not project_dir.is_absolute():
+            train_args["project"] = str(
+                (Path(config_path).resolve().parent / project_dir).resolve()
+            )
 
     results = model.train(data=str(config_path), **train_args)
     run_dir = Path(model.trainer.save_dir)
