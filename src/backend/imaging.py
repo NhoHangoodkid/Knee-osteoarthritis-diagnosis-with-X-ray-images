@@ -128,6 +128,46 @@ def build_visualizations(original_rgb, femur_mask, tibia_mask, roi_mask, reconst
     }
 
 
+def build_residual_heatmap(original_rgb, reconstructed_gray, roi_mask, sensitivity=70):
+    """Overlay ROI reconstruction residuals; higher sensitivity reveals more pixels."""
+    if (
+        original_rgb.ndim != 3
+        or original_rgb.shape[2] != 3
+        or original_rgb.shape[:2] != reconstructed_gray.shape
+        or original_rgb.shape[:2] != roi_mask.shape
+    ):
+        raise ValueError("Heatmap inputs must have matching image dimensions.")
+    if not 0 <= sensitivity <= 100:
+        raise ValueError("Heatmap sensitivity must be between 0 and 100.")
+
+    original_gray = cv2.cvtColor(original_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    residual = np.abs(
+        original_gray - reconstructed_gray.astype(np.float32)
+    )
+    roi_alpha = roi_mask.astype(np.float32) / 255.0
+    valid_residuals = residual[roi_alpha > 0.1]
+    if not valid_residuals.size:
+        return original_rgb.copy()
+
+    cutoff = float(np.percentile(valid_residuals, 100 - sensitivity))
+    scale = float(np.percentile(valid_residuals, 99))
+    visible = (residual > 0) & (residual >= cutoff) & (roi_alpha > 0.1)
+    normalized_residual = np.zeros_like(residual)
+    if scale > 1e-8:
+        normalized_residual = np.clip(residual / scale, 0.0, 1.0)
+
+    heatmap_bgr = cv2.applyColorMap(
+        (normalized_residual * 255).astype(np.uint8),
+        cv2.COLORMAP_TURBO,
+    )
+    heatmap_rgb = cv2.cvtColor(heatmap_bgr, cv2.COLOR_BGR2RGB)
+    heatmap_alpha = (roi_alpha * visible * 0.7)[:, :, None]
+    return (
+        original_rgb.astype(np.float32) * (1.0 - heatmap_alpha)
+        + heatmap_rgb.astype(np.float32) * heatmap_alpha
+    ).clip(0, 255).astype(np.uint8)
+
+
 def build_attention_overlay(original_rgb, attention_map):
     """Blend a full-image classifier attention map with the original X-ray."""
     if original_rgb.ndim != 3 or original_rgb.shape[2] != 3:
