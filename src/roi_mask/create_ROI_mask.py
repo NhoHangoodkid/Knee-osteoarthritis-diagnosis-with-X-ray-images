@@ -1,14 +1,7 @@
 """This script create ROI mask for GAN tasks."""
 
-from ultralytics import YOLO
 import cv2
-from pathlib import Path
 import numpy as np
-
-model_path = Path(__file__).resolve().parents[1] / "Segmentation" / "runs" / "finetune_yolo11n_seg-2" / "weights" / "best.pt"
-data_dir = Path(__file__).resolve().parents[2] / "Data"
-
-model = YOLO(model_path)
 
 def segment_image(image_dir, model, confidence):
     """This function calls a segmentation model to segment an image."""
@@ -72,6 +65,38 @@ def create_binary_mask(image, result):
         raise ValueError("The model must detect both femur and tibia.")
 
     return femur_mask, tibia_mask
+
+
+def create_joint_gap_mask(femur_mask, tibia_mask):
+    """Create a mask for the visible gap between the femur and tibia."""
+    if femur_mask.ndim != 2 or tibia_mask.ndim != 2:
+        raise ValueError("Femur and tibia masks must be two-dimensional.")
+    if femur_mask.shape != tibia_mask.shape:
+        raise ValueError("Femur and tibia masks must have matching dimensions.")
+
+    height, width = femur_mask.shape
+    # Image y-coordinates increase downward, so max y is the femur's lower edge.
+    y_coordinates = np.arange(height)[:, np.newaxis]
+    femur_bottom = np.where(femur_mask > 0, y_coordinates, -1).max(axis=0)
+    tibia_top = np.where(tibia_mask > 0, y_coordinates, height).min(axis=0)
+    # Keep columns where both bones exist and there is at least one gap pixel.
+    valid_columns = ((femur_bottom >= 0) & (tibia_top < height) & (femur_bottom + 1 < tibia_top))
+    if not np.any(valid_columns):
+        raise ValueError("No vertical joint gap was found between the bone masks.")
+
+    # Exclude unusually wide gaps that likely come from segmentation at the edges.
+    gap_heights = tibia_top - femur_bottom - 1
+    lower_quartile, upper_quartile = np.percentile(gap_heights[valid_columns], (25, 75))
+    max_gap_height = upper_quartile + 1.5 * (upper_quartile - lower_quartile)
+    valid_columns &= gap_heights <= max_gap_height
+
+    # Fill only the pixels between the two bone edges in each valid column.
+    gap_mask = np.zeros((height, width), dtype = np.uint8)
+    for x_coordinate in np.flatnonzero(valid_columns):
+        gap_mask[femur_bottom[x_coordinate] + 1:tibia_top[x_coordinate], x_coordinate] = 255
+
+    return gap_mask
+
 
 def extract_contours(femur_mask, tibia_mask):
     """Extract contours from masks. The algorithm stands behind cv2.findContours is Suzuki Algorithm"""
