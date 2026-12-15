@@ -3,10 +3,8 @@
 from src.roi_mask.create_ROI_mask import (
     blur_contour_mask,
     create_binary_mask,
+    create_joint_gap_mask,
     dilate_contour_mask,
-    draw_joint_contours,
-    extract_contours,
-    select_joint_facing_points,
 )
 
 
@@ -27,7 +25,7 @@ class SegmentationService:
         )
         if not model_path.is_file():
             raise FileNotFoundError(f"Segmentation model not found: {model_path}")
-        self.model = YOLO(str(model_path))
+        self.model = YOLO(str(model_path), task="segment")
         self.device = device
         self.settings = settings
         self.engine = engine
@@ -57,19 +55,9 @@ class SegmentationService:
         for image, result in zip(images, results):
             try:
                 femur_mask, tibia_mask = create_binary_mask(image.bgr, result)
-                femur_contours, tibia_contours = extract_contours(femur_mask, tibia_mask)
-                # Derive the ROI from the facing edges of the two segmented bones.
-                femur_segments, tibia_segments = select_joint_facing_points(
-                    femur_contours,
-                    tibia_contours,
-                )
-                contour_mask = draw_joint_contours(
-                    image.bgr.shape,
-                    femur_segments,
-                    tibia_segments,
-                )
+                gap_mask = create_joint_gap_mask(femur_mask, tibia_mask)
                 dilated_mask = dilate_contour_mask(
-                    contour_mask,
+                    gap_mask,
                     kernel_size=self.settings.roi_dilation_kernel,
                 )
                 roi_mask = blur_contour_mask(
