@@ -4,7 +4,7 @@ This project provides an experimental research and demonstration system for anal
 
 The project does not replace professional medical diagnosis, radiological assessment, or consultation with a qualified healthcare provider. Any prediction produced by this system is for research and demonstration purposes only.
 
-<img src="1215.gif" alt="Project demonstration" width="100%">
+![Project demonstration](1215.gif)
 
 ## Overview
 
