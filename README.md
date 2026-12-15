@@ -1,1 +1,0 @@
-# Knee-osteoarthritis-diagnosis-with-X-ray-images
