@@ -124,7 +124,7 @@ class BackendSettings:
         return self.onnx_model_dir / "reconstruction.onnx"
 
     def select_engine(self):
-        """Choose ONNX only when all three exported models are available."""
+        """Choose ONNX when exported models exist, unless PyTorch CUDA avoids CPU-only ONNX."""
         onnx_paths = (
             self.classifier_onnx,
             self.segmentation_onnx,
@@ -141,7 +141,22 @@ class BackendSettings:
                 )
             return "onnx"
         # Auto mode must use one engine for the whole pipeline, so require every ONNX artifact.
-        return "onnx" if all(path.is_file() for path in onnx_paths) else "pytorch"
+        if not all(path.is_file() for path in onnx_paths):
+            return "pytorch"
+
+        # If GPU inference is allowed and ONNX Runtime lacks CUDA while PyTorch has CUDA,
+        # prefer PyTorch CUDA over CPU-only ONNX for much faster bilateral inference.
+        if self.device != "cpu":
+            import torch
+
+            from ..inference.onnx_utils import available_onnx_providers
+
+            if (
+                "CUDAExecutionProvider" not in available_onnx_providers()
+                and torch.cuda.is_available()
+            ):
+                return "pytorch"
+        return "onnx"
 
     def validate(self):
         """Reject invalid resource limits and image-processing settings early."""
