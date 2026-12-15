@@ -20,7 +20,7 @@ root_dir = Path(__file__).resolve().parent
 
 
 class XrayDataset(Dataset):
-    """Load matching masked images, ROI masks, and original targets."""
+    """Load masked images, soft ROI masks, and their original targets."""
 
     def __init__(self, split: str, data_dir: Path, image_size: int = 224):
         """Set up image paths for one dataset split."""
@@ -35,8 +35,6 @@ class XrayDataset(Dataset):
         # Match by filename so every input has the correct original target.
         masked_names = {path.name for path in self.masked_dir.glob("*.png")}
         original_names = {path.name for path in self.original_dir.glob("*.png")}
-        mask_names = {path.name for path in self.mask_dir.glob("*.png")} if self.mask_dir.is_dir() else None
-        self.uses_saved_masks = mask_names is not None
         missing_original = sorted(masked_names - original_names)
         missing_masked = sorted(original_names - masked_names)
         if missing_original or missing_masked:
@@ -45,20 +43,26 @@ class XrayDataset(Dataset):
                 f"(missing originals: {len(missing_original)}, "
                 f"missing masked: {len(missing_masked)})."
             )
-        if mask_names is not None and mask_names != masked_names:
+        mask_names = (
+            {path.name for path in self.mask_dir.glob("*.png")}
+            if self.mask_dir.is_dir()
+            else set()
+        )
+        if mask_names and mask_names != masked_names:
             raise ValueError(
                 "ROI mask filenames do not match masked/original filenames "
                 f"(missing masks: {len(masked_names - mask_names)}, "
                 f"unexpected masks: {len(mask_names - masked_names)})."
             )
-        if mask_names is None:
+        self.uses_saved_masks = mask_names == masked_names
+        if not self.uses_saved_masks:
             warnings.warn(
-                f"No ROI mask folder found for split '{split}'; estimating masks "
-                "from masked/original pairs. Re-run data_GAN.py to save exact masks.",
+                f"No complete ROI masks found for split '{split}'; estimating masks "
+                "from masked/original pairs. Re-run data_reconstruction.py to save "
+                "exact masks.",
                 RuntimeWarning,
                 stacklevel=2,
             )
-
         self.image_names = sorted(masked_names)
         if not self.image_names:
             raise ValueError(f"No PNG image pairs found for split '{split}'.")
@@ -92,7 +96,7 @@ class XrayDataset(Dataset):
             mask = cv2.resize(
                 mask,
                 (self.image_size, self.image_size),
-                interpolation = cv2.INTER_AREA
+                interpolation = cv2.INTER_AREA,
             )
         return torch.from_numpy(mask.astype(np.float32)).unsqueeze(0) / 255.0
 
@@ -101,12 +105,10 @@ class XrayDataset(Dataset):
         image_name = self.image_names[index]
         masked = self.load_image(self.masked_dir / image_name)
         original = self.load_image(self.original_dir / image_name)
-        if self.mask_dir.is_dir():
+        if self.uses_saved_masks:
             mask = self.load_mask(self.mask_dir / image_name)
         else:
-            # The existing preprocessing blends the ROI toward white:
-            # masked = original * (1 - mask) + mask.
-            # At white saturation the blend strength cannot be recovered, so use zero there.
+            # White pixels hide the blend strength, so legacy datasets cannot recover it.
             remaining = 1.0 - original
             mask = torch.where(
                 remaining > 1e-6,
@@ -317,6 +319,26 @@ def validate(generator: nn.Module, loader: DataLoader, device: torch.device) -> 
     }
 
 
+def roi_gradient_loss(generated: torch.Tensor, original: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Compare image gradients where the ROI mask indicates reconstruction."""
+    horizontal_error = torch.abs(
+        (generated[:, :, :, 1:] - generated[:, :, :, :-1])
+        - (original[:, :, :, 1:] - original[:, :, :, :-1])
+    )
+    vertical_error = torch.abs(
+        (generated[:, :, 1:, :] - generated[:, :, :-1, :])
+        - (original[:, :, 1:, :] - original[:, :, :-1, :])
+    )
+    horizontal_weight = torch.maximum(mask[:, :, :, 1:], mask[:, :, :, :-1])
+    vertical_weight = torch.maximum(mask[:, :, 1:, :], mask[:, :, :-1, :])
+    total_weight = horizontal_weight.sum() + vertical_weight.sum()
+    weighted_error = (
+        (horizontal_error * horizontal_weight).sum()
+        + (vertical_error * vertical_weight).sum()
+    )
+    return weighted_error / total_weight.clamp_min(1.0)
+
+
 def train(config: dict, resume: Path | None = None) -> None:
     """Train the U-Net reconstruction model and save its best/latest checkpoints."""
     if resume is not None and not resume.is_file():
@@ -338,6 +360,8 @@ def train(config: dict, resume: Path | None = None) -> None:
     image_size = int(config["image_size"])
     train_dataset = XrayDataset("train", data_dir, image_size)
     val_dataset = XrayDataset("val", data_dir, image_size)
+    if train_dataset.uses_saved_masks != val_dataset.uses_saved_masks:
+        raise ValueError("Train and validation splits must use the same ROI mask source.")
     batch_size = int(config["batch_size"])
     train_loader = DataLoader(train_dataset, batch_size = batch_size, shuffle = True, num_workers = int(config.get("workers", 0)), pin_memory = device.type == "cuda")
     val_loader = DataLoader(val_dataset, batch_size = batch_size, shuffle = False, num_workers = int(config.get("workers", 0)), pin_memory = device.type == "cuda")
@@ -347,11 +371,15 @@ def train(config: dict, resume: Path | None = None) -> None:
     generator.apply(weights_init)
 
     roi_loss_weight = float(config["roi_loss_weight"])
+    roi_gradient_weight = float(config.get("roi_gradient_weight", 0.2))
+    if not np.isfinite(roi_gradient_weight) or roi_gradient_weight < 0:
+        raise ValueError("roi_gradient_weight must be a finite non-negative value.")
     optimizer = torch.optim.Adam(generator.parameters(), lr = float(config["lr"]), betas = (0.5, 0.999))
     scaler = GradScaler(enabled = device.type == "cuda")
 
     start_epoch = 1
     best_mae = float("inf")
+    best_roi_mae = float("inf")
     epochs_without_improvement = 0
     if resume is not None:
         checkpoint = torch.load(resume, map_location = device)
@@ -360,10 +388,25 @@ def train(config: dict, resume: Path | None = None) -> None:
                 "This checkpoint is not a U-Net reconstruction checkpoint and cannot be resumed. "
                 "Start a new run or pass a compatible checkpoint."
             )
+        current_mask_source = (
+            "saved_masks" if train_dataset.uses_saved_masks else "estimated_from_pairs"
+        )
+        checkpoint_mask_source = checkpoint.get("mask_source", "estimated_from_pairs")
+        if checkpoint_mask_source != current_mask_source:
+            raise ValueError(
+                "Cannot resume with a different ROI mask source. Start a new run "
+                "after preparing the matching data."
+            )
         generator.load_state_dict(checkpoint["generator"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         start_epoch = int(checkpoint["epoch"]) + 1
         best_mae = float(checkpoint.get("best_mae", float("inf")))
+        best_roi_mae = float(
+            checkpoint.get(
+                "best_roi_mae",
+                checkpoint.get("val_metrics", {}).get("roi_mae", float("inf")),
+            )
+        )
         epochs_without_improvement = int(checkpoint.get("epochs_without_improvement", 0))
         print(f"Resumed from epoch {start_epoch - 1}: {resume}")
 
@@ -379,10 +422,12 @@ def train(config: dict, resume: Path | None = None) -> None:
         f"  Pairs: train={len(train_dataset)} ({len(train_loader)} batches), "
         f"val={len(val_dataset)} ({len(val_loader)} batches)\n"
         f"  ROI masks: train={train_mask_source}, val={val_mask_source}\n"
+        f"  Checkpoint selection: validation ROI MAE\n"
         f"  Image size: {image_size}x{image_size} | batch size: {batch_size} "
         f"| workers: {int(config.get('workers', 0))}\n"
         f"  Optimizer: Adam | learning rate: {float(config['lr']):g} "
-        f"| ROI loss weight: {roi_loss_weight:g}\n"
+        f"| ROI pixel weight: {roi_loss_weight:g} "
+        f"| ROI gradient weight: {roi_gradient_weight:g}\n"
         f"  Epochs: 1-{int(config['epochs'])} | patience: {int(config['patience'])} "
         f"| seed: {seed}\n"
         f"  Output: {output_dir}"
@@ -411,7 +456,11 @@ def train(config: dict, resume: Path | None = None) -> None:
                 generated = generator(masked, mask)
                 # Emphasize restoration inside the ROI while still supervising the context.
                 pixel_weights = 1.0 + (roi_loss_weight - 1.0) * mask
-                loss = (torch.abs(generated - original) * pixel_weights).sum() / pixel_weights.sum()
+                pixel_loss = (
+                    torch.abs(generated - original) * pixel_weights
+                ).sum() / pixel_weights.sum()
+                gradient_loss = roi_gradient_loss(generated, original, mask)
+                loss = pixel_loss + roi_gradient_weight * gradient_loss
                 loss_l1 = F.l1_loss(generated, original)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
@@ -430,9 +479,10 @@ def train(config: dict, resume: Path | None = None) -> None:
 
         train_batches = len(train_loader)
         metrics = validate(generator, val_loader, device)
-        improved = metrics["mae"] < best_mae
+        improved = metrics["roi_mae"] < best_roi_mae
         if improved:
             best_mae = metrics["mae"]
+            best_roi_mae = metrics["roi_mae"]
             epochs_without_improvement = 0
         else:
             epochs_without_improvement += 1
@@ -455,7 +505,8 @@ def train(config: dict, resume: Path | None = None) -> None:
             f"| val MAE={metrics['mae']:.4f} ROI MAE={metrics['roi_mae']:.4f} "
             f"context MAE={metrics['context_mae']:.4f} MSE={metrics['mse']:.4f} "
             f"PSNR={metrics['psnr']:.2f} dB "
-            f"| best MAE={best_mae:.4f} ({status}) "
+            f"| best ROI MAE={best_roi_mae:.4f} "
+            f"(whole-image MAE={best_mae:.4f}; {status}) "
             f"| lr={optimizer.param_groups[0]['lr']:.2e} "
             f"| time={elapsed / 60:.1f} min "
             f"| ETA(max)={eta_hours:02d}:{eta_minutes:02d}:{eta_seconds:02d}"
@@ -463,10 +514,14 @@ def train(config: dict, resume: Path | None = None) -> None:
 
         checkpoint = {
             "model": "unet_reconstruction",
+            "mask_source": (
+                "saved_masks" if train_dataset.uses_saved_masks else "estimated_from_pairs"
+            ),
             "epoch": epoch,
             "generator": generator.state_dict(),
             "optimizer": optimizer.state_dict(),
             "best_mae": best_mae,
+            "best_roi_mae": best_roi_mae,
             "epochs_without_improvement": epochs_without_improvement,
             "config": config,
             "val_metrics": metrics

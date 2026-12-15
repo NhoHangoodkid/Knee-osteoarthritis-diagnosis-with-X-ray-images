@@ -7,6 +7,7 @@ workers: 0
 epochs: 150
 lr: 0.0002
 roi_loss_weight: 3.0
+roi_gradient_weight: 0.2
 base_channels: 32
 patience: 30
 log_every: 20

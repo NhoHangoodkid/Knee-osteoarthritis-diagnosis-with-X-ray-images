@@ -98,6 +98,15 @@ def main():
 
     data_dir = resolve_path(str(config["data_dir"]))
     dataset = XrayDataset("test", data_dir, int(config["image_size"]))
+    checkpoint_mask_source = checkpoint.get("mask_source", "estimated_from_pairs")
+    data_mask_source = (
+        "saved_masks" if dataset.uses_saved_masks else "estimated_from_pairs"
+    )
+    if checkpoint_mask_source != data_mask_source:
+        raise ValueError(
+            f"Checkpoint expects {checkpoint_mask_source} but test data uses "
+            f"{data_mask_source}; evaluate with matching preprocessing."
+        )
     loader = DataLoader(
         dataset,
         batch_size = int(config.get("batch_size", 4)),
@@ -137,12 +146,22 @@ def main():
     preservation_rate = exact_preserved_pixels / reconstruction_totals["outside_pixels"]
     mask_coverage = total_mask_weight / total_pixels
     mask_source = "saved masks" if dataset.uses_saved_masks else "estimated from paired images"
+    validation_metrics = checkpoint.get("val_metrics")
+    if not isinstance(validation_metrics, dict):
+        validation_metrics = {}
+    best_validation_roi_mae = float(
+        checkpoint.get(
+            "best_roi_mae",
+            validation_metrics.get("roi_mae", checkpoint["best_mae"]),
+        )
+    )
 
     report = {
         "split": "test",
         "checkpoint": str(checkpoint_path),
         "checkpoint_epoch": int(checkpoint["epoch"]),
         "best_validation_mae": float(checkpoint["best_mae"]),
+        "best_validation_roi_mae": best_validation_roi_mae,
         "device": str(device),
         "images": len(dataset),
         "image_size": int(config["image_size"]),
@@ -159,6 +178,7 @@ def main():
         json.dump(report, file, indent = 2)
 
     print(f"Checkpoint: {checkpoint_path} (epoch {report['checkpoint_epoch']})")
+    print(f"Best validation ROI MAE: {best_validation_roi_mae:.6f}")
     print(f"Test images: {len(dataset)} | device: {device} | ROI masks: {mask_source}")
     print(f"Soft-mask coverage: {mask_coverage:.2%}")
     print(f"Exact copy outside mask: {preservation_rate:.2%}")
