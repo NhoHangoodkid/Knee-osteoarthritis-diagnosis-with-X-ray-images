@@ -67,14 +67,8 @@ class KneeInferencePipeline:
         )
         self._inference_lock = Lock()
 
-    def predict_pair(
-        self,
-        left_bytes,
-        right_bytes,
-        clinical_context_provided,
-        include_attention=False,
-    ):
-        """Run both model branches and encode bounded previews for the API response."""
+    def _run_pair_models(self, left_bytes, right_bytes, include_attention=False):
+        """Decode both knees and run classifier, segmentation, and reconstruction in one batch."""
         # Decode before taking the inference lock so requests can prepare inputs concurrently.
         images = [
             decode_xray(left_bytes, self.settings.max_image_pixels),
@@ -92,6 +86,44 @@ class KneeInferencePipeline:
                 images,
                 [item["roi"] for item in masks],
             )
+        return images, classifications, masks, reconstructions
+
+    def predict_pair_raw(self, left_bytes, right_bytes):
+        """Run batched bilateral inference and return full-resolution arrays without preview encoding."""
+        images, classifications, masks, reconstructions = self._run_pair_models(
+            left_bytes,
+            right_bytes,
+            include_attention=False,
+        )
+        return [
+            {
+                "original": image.rgb,
+                "reconstructed": reconstruction,
+                "roi_mask": image_masks["roi"],
+                "predicted_kl_grade": classification["predicted_kl_grade"],
+                "probabilities": classification["probabilities"],
+            }
+            for image, classification, image_masks, reconstruction in zip(
+                images,
+                classifications,
+                masks,
+                reconstructions,
+            )
+        ]
+
+    def predict_pair(
+        self,
+        left_bytes,
+        right_bytes,
+        clinical_context_provided,
+        include_attention=False,
+    ):
+        """Run both model branches and encode bounded previews for the API response."""
+        images, classifications, masks, reconstructions = self._run_pair_models(
+            left_bytes,
+            right_bytes,
+            include_attention=include_attention,
+        )
 
         side_results = []
         for side, image, classification, image_masks, reconstruction in zip(("left", "right"), images, classifications, masks, reconstructions):
@@ -150,3 +182,40 @@ class KneeInferencePipeline:
                 "This research demo is not a substitute for review by a qualified clinician.",
             ],
         )
+
+    def predict_image(self, image_bytes, include_attention=False):
+        """Generate full-resolution reconstruction visualizations for one X-ray."""
+        image = decode_xray(image_bytes, self.settings.max_image_pixels)
+
+        with self._inference_lock:
+            classification = self.classifier.predict_pair(
+                [image, image],
+                include_attention=include_attention,
+            )[0]
+            # Exported ONNX models use a fixed bilateral batch, even for one image.
+            image_masks = self.segmentation.create_pair_masks([image, image])[0]
+            reconstruction = self.reconstruction.reconstruct_image(
+                image,
+                image_masks["roi"],
+            )
+
+        visualizations = build_visualizations(
+            original_rgb=image.rgb,
+            femur_mask=image_masks["femur"],
+            tibia_mask=image_masks["tibia"],
+            roi_mask=image_masks["roi"],
+            reconstructed_gray=reconstruction,
+        )
+        if include_attention:
+            visualizations["classifier_attention"] = build_attention_overlay(
+                image.rgb,
+                classification["attention_map"],
+            )
+        return {
+            "original": image.rgb,
+            "reconstructed": reconstruction,
+            "roi_mask": image_masks["roi"],
+            "predicted_kl_grade": classification["predicted_kl_grade"],
+            "probabilities": classification["probabilities"],
+            **visualizations,
+        }
