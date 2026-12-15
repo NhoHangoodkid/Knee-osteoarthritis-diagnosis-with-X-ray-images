@@ -1,8 +1,6 @@
-path: 'D:\Studying\Knee osteoarthritis diagnosis with X-ray images\src\Segmentation\data_segmentation'
-
-train: train/images
-val: val/images
-test: test/images
+train: data_segmentation\train\images
+val: data_segmentation\val\images
+test: data_segmentation\test\images
 
 names:
   0: femur
@@ -43,6 +41,6 @@ train_args:
   save_period: 10
   plots: true
   verbose: true
-  project: 'D:\Studying\Knee osteoarthritis diagnosis with X-ray images\src\Segmentation\runs'
+  project: runs
   name: finetune_yolo11n_seg_2
   exist_ok: false
