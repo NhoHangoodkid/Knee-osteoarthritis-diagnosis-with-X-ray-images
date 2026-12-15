@@ -1,5 +1,7 @@
 """Batched ROI reconstruction using the trained U-Net generator."""
 
+import json
+
 import cv2
 import numpy as np
 import torch
@@ -38,6 +40,17 @@ class ReconstructionService:
             if len(input_shape) != 4 or not isinstance(input_shape[-1], int):
                 raise ValueError("ONNX reconstruction input must have a fixed spatial size.")
             self.image_size = input_shape[-1]
+            metadata = self.session.get_modelmeta().custom_metadata_map
+            reconstruction_metadata = metadata.get("reconstruction_metadata")
+            if reconstruction_metadata is None:
+                self.mask_source = "estimated_from_pairs"
+            else:
+                try:
+                    self.mask_source = json.loads(reconstruction_metadata)["mask_source"]
+                except (KeyError, TypeError, ValueError) as error:
+                    raise ValueError(
+                        f"ONNX reconstruction metadata is invalid: {onnx_path}"
+                    ) from error
         else:
             if not checkpoint_path.is_file():
                 raise FileNotFoundError(
@@ -50,10 +63,17 @@ class ReconstructionService:
             if not isinstance(model_config, dict):
                 raise ValueError("Reconstruction checkpoint has no valid model configuration.")
 
+            self.mask_source = checkpoint.get("mask_source", "estimated_from_pairs")
+            if self.mask_source not in {"saved_masks", "estimated_from_pairs"}:
+                raise ValueError(
+                    f"Unsupported reconstruction mask source: {self.mask_source}"
+                )
             self.image_size = int(model_config["image_size"])
             self.generator = UNetGenerator(int(model_config.get("base_channels", 32)))
             self.generator.load_state_dict(checkpoint["generator"])
             self.generator.to(device).eval()
+        if self.mask_source not in {"saved_masks", "estimated_from_pairs"}:
+            raise ValueError(f"Unsupported reconstruction mask source: {self.mask_source}")
         self.device = device
         self.use_amp = device.type == "cuda"
 
@@ -61,7 +81,17 @@ class ReconstructionService:
         """Inpaint both masked ROIs in one generator call."""
         if len(images) != 2 or len(roi_masks) != 2:
             raise ValueError("Reconstruction inference requires a bilateral image pair.")
+        return self._reconstruct(images, roi_masks)
 
+    def reconstruct_image(self, image, roi_mask):
+        """Inpaint one masked ROI and restore the uploaded image dimensions."""
+        # The exported ONNX model has a fixed bilateral batch dimension.
+        return self._reconstruct(
+            [image, image],
+            [roi_mask, roi_mask],
+        )[0]
+
+    def _reconstruct(self, images, roi_masks):
         masked_tensors = []
         mask_tensors = []
         for image, roi_mask in zip(images, roi_masks):
@@ -98,17 +128,18 @@ class ReconstructionService:
             # Convert the model's [-1, 1] output back to grayscale pixels, then restore
             # the uploaded image dimensions for consistent API visualizations.
             restored_224 = ((reconstructed[index, 0] + 1.0) * 127.5).clip(0, 255).astype(np.uint8)
-            outputs.append(
-                cv2.resize(
-                    restored_224,
-                    (image.gray.shape[1], image.gray.shape[0]),
-                    interpolation=cv2.INTER_LINEAR,
-                )
+            restored = cv2.resize(
+                restored_224,
+                (image.gray.shape[1], image.gray.shape[0]),
+                interpolation=cv2.INTER_LINEAR,
             )
+            unmasked_pixels = roi_masks[index] == 0
+            restored[unmasked_pixels] = image.gray[unmasked_pixels]
+            outputs.append(restored)
         return outputs
 
     def _prepare_image(self, image, roi_mask):
-        """Match masked-image generation and mask estimation used during GAN training."""
+        """Match masked-image generation and ROI mask handling used during training."""
         masked_full_size = apply_roi_mask(image[:, :, None], roi_mask)[:, :, 0]
         resized_original = cv2.resize(
             image,
@@ -129,11 +160,23 @@ class ReconstructionService:
             - 1.0
         )
 
-        # Training estimated masks from the masked/original pair when no mask files existed.
-        remaining = 1.0 - original_tensor
-        estimated_mask = torch.where(
-            remaining > 1e-6,
-            (masked_tensor - original_tensor) / remaining.clamp_min(1e-6),
-            torch.zeros_like(original_tensor),
-        ).clamp_(0.0, 1.0)
-        return masked_tensor, estimated_mask
+        if self.mask_source == "saved_masks":
+            resized_mask = cv2.resize(
+                roi_mask,
+                (self.image_size, self.image_size),
+                interpolation=cv2.INTER_AREA,
+            )
+            mask_tensor = (
+                torch.from_numpy(resized_mask.astype(np.float32))
+                .unsqueeze(0)
+                / 255.0
+            )
+        else:
+            # Legacy checkpoints were trained with masks inferred from image pairs.
+            remaining = 1.0 - original_tensor
+            mask_tensor = torch.where(
+                remaining > 1e-6,
+                (masked_tensor - original_tensor) / remaining.clamp_min(1e-6),
+                torch.zeros_like(original_tensor),
+            ).clamp_(0.0, 1.0)
+        return masked_tensor, mask_tensor
