@@ -168,31 +168,36 @@ def build_residual_heatmap(original_rgb, reconstructed_gray, roi_mask, sensitivi
     ).clip(0, 255).astype(np.uint8)
 
 
-def build_attention_overlay(original_rgb, attention_map):
-    """Blend a full-image classifier attention map with the original X-ray."""
+def build_activation_overlay(original_rgb, activation_map):
+    """Blend a full-image classifier activation map with the original X-ray."""
     if original_rgb.ndim != 3 or original_rgb.shape[2] != 3:
         raise ValueError("The original image must be an RGB image.")
-    if attention_map.ndim != 2 or not np.isfinite(attention_map).all():
-        raise ValueError("The classifier attention map must be a finite 2D array.")
+    if activation_map.ndim != 2 or not np.isfinite(activation_map).all():
+        raise ValueError("The classifier activation map must be a finite 2D array.")
 
     height, width = original_rgb.shape[:2]
-    attention = cv2.resize(
-        attention_map.astype(np.float32),
+    activation = cv2.resize(
+        activation_map.astype(np.float32),
         (width, height),
         interpolation=cv2.INTER_CUBIC,
     )
-    attention = np.clip(attention, 0.0, 1.0)
-    attention = cv2.GaussianBlur(attention, (0, 0), sigmaX=1.0)
-    attention = np.clip(attention, 0.0, 1.0)
+    activation = np.clip(activation, 0.0, 1.0)
+    activation = cv2.GaussianBlur(activation, (0, 0), sigmaX=1.0)
+    activation = np.clip(activation, 0.0, 1.0)
 
     heatmap_bgr = cv2.applyColorMap(
-        (attention * 255).astype(np.uint8),
+        (activation * 255).astype(np.uint8),
         cv2.COLORMAP_TURBO,
     )
     heatmap_rgb = cv2.cvtColor(heatmap_bgr, cv2.COLOR_BGR2RGB)
-    alpha = (np.power(attention, 0.7) * 0.6)[:, :, None]
+    alpha = (np.power(activation, 0.7) * 0.6)[:, :, None]
     overlay = (
         original_rgb.astype(np.float32) * (1.0 - alpha)
         + heatmap_rgb.astype(np.float32) * alpha
     )
     return np.clip(overlay, 0, 255).astype(np.uint8)
+
+
+def build_attention_overlay(original_rgb, attention_map):
+    """Blend a full-image classifier attention map with the original X-ray."""
+    return build_activation_overlay(original_rgb, attention_map)

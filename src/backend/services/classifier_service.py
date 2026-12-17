@@ -109,10 +109,10 @@ class ClassifierService:
         )
         self.use_amp = device.type == "cuda"
 
-    def _load_attention_model(self):
+    def _load_vit_model(self):
         if self.architecture != "vit_b_16":
             raise ValueError(
-                "Classifier attention maps are supported only for the vit_b_16 model."
+                "Classifier visualization maps are supported only for the vit_b_16 model."
             )
         if self.model is not None:
             return
@@ -138,7 +138,7 @@ class ClassifierService:
         self.model = model.to(self.device).eval()
 
     def _forward_with_attention(self, image_batch):
-        self._load_attention_model()
+        self._load_vit_model()
         model = self.model
         if not isinstance(model, VisionTransformer):
             raise ValueError("Classifier attention maps require a Vision Transformer model.")
@@ -189,19 +189,87 @@ class ClassifierService:
         if not isinstance(stride, tuple) or len(stride) != 2:
             raise ValueError("The classifier patch projection has an unsupported stride.")
         patch_height, patch_width = stride
+        attention_map = rollout_attention(
+            attention_weights,
+            image_batch.shape[-2] // patch_height,
+            image_batch.shape[-1] // patch_width,
+        )
+        return logits, attention_map
+
+    @staticmethod
+    def _reshape_and_normalize_patch_maps(maps, model, image_batch):
+        stride = getattr(model.conv_proj, "stride", None)
+        if not isinstance(stride, tuple) or len(stride) != 2:
+            raise ValueError("The classifier patch projection has an unsupported stride.")
+        patch_height, patch_width = stride
         grid_height = image_batch.shape[-2] // patch_height
         grid_width = image_batch.shape[-1] // patch_width
-        attention_maps = rollout_attention(
-            attention_weights,
-            grid_height,
-            grid_width,
-        )
-        return logits, attention_maps
+        token_count = grid_height * grid_width
+        if maps.shape[1] != token_count:
+            raise ValueError("Classifier visualization tokens do not match the patch grid.")
+        maps = maps.reshape(image_batch.shape[0], grid_height, grid_width)
+        minimum = maps.amin(dim=(1, 2), keepdim=True)
+        maximum = maps.amax(dim=(1, 2), keepdim=True)
+        return (maps - minimum) / (maximum - minimum).clamp_min(1e-8)
 
-    def predict_pair(self, images, include_attention=False):
+    def _forward_with_gradcam(self, image_batch, target_indices=None):
+        self._load_vit_model()
+        model = self.model
+        if not isinstance(model, VisionTransformer):
+            raise ValueError("Classifier Grad-CAM requires a Vision Transformer model.")
+        layers = tuple(model.encoder.layers.children())
+        if not layers:
+            raise ValueError("The classifier has no Vision Transformer encoder layers.")
+
+        layer_activations = []
+
+        def collect_layer_input(_module, args):
+            if not args or not isinstance(args[0], torch.Tensor):
+                raise RuntimeError("The Vision Transformer layer input is unsupported.")
+            layer_activations.append(args[0])
+
+        hook = layers[-1].register_forward_pre_hook(collect_layer_input)
+        try:
+            with torch.enable_grad():
+                logits = model(image_batch.to(self.device))
+                if len(layer_activations) != 1:
+                    raise RuntimeError("Could not capture the final Vision Transformer layer input.")
+                activations = layer_activations[0]
+                if activations.ndim != 3:
+                    raise ValueError("The final Vision Transformer layer input has an unsupported shape.")
+                if target_indices is None:
+                    target_indices = logits.argmax(dim=1)
+                target_indices = torch.as_tensor(
+                    target_indices,
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                if target_indices.shape != (image_batch.shape[0],):
+                    raise ValueError("Grad-CAM requires one target class per image.")
+                target_scores = logits.gather(1, target_indices[:, None]).sum()
+                gradients = torch.autograd.grad(target_scores, activations)[0]
+        finally:
+            hook.remove()
+
+        patch_activations = activations[:, 1:, :].float()
+        patch_gradients = gradients[:, 1:, :].float()
+        if patch_activations.shape[1] == 0:
+            raise ValueError("The Vision Transformer produced no image patch tokens.")
+        channel_weights = patch_gradients.mean(dim=1, keepdim=True)
+        patch_maps = torch.relu((channel_weights * patch_activations).sum(dim=-1))
+        gradcam_maps = self._reshape_and_normalize_patch_maps(
+            patch_maps,
+            model,
+            image_batch,
+        )
+        return logits.detach(), gradcam_maps
+
+    def predict_pair(self, images, include_attention=False, include_gradcam=False):
         """Run one batched forward pass for the left and right X-rays."""
         if len(images) != 2:
             raise ValueError("Classifier inference requires exactly two X-ray images.")
+        if include_attention and include_gradcam:
+            raise ValueError("Request either attention maps or Grad-CAM, not both.")
 
         image_tensors = []
         for image in images:
@@ -211,6 +279,7 @@ class ClassifierService:
             image_tensors.append(transformed)
         image_batch = torch.stack(image_tensors)
         attention_maps = None
+        gradcam_maps = None
         if self.engine == "onnx":
             if self.session is None:
                 raise RuntimeError("ONNX classifier session was not initialized.")
@@ -221,11 +290,19 @@ class ClassifierService:
             probabilities = torch.softmax(torch.from_numpy(logits), dim=1)
             if include_attention:
                 _, attention_maps = self._forward_with_attention(image_batch)
+            elif include_gradcam:
+                target_indices = probabilities.argmax(dim=1)
+                _, gradcam_maps = self._forward_with_gradcam(
+                    image_batch,
+                    target_indices,
+                )
         else:
             if self.model is None:
                 raise RuntimeError("PyTorch classifier model was not initialized.")
             if include_attention:
                 logits, attention_maps = self._forward_with_attention(image_batch)
+            elif include_gradcam:
+                logits, gradcam_maps = self._forward_with_gradcam(image_batch)
             else:
                 image_batch = image_batch.to(self.device)
                 with torch.inference_mode():
@@ -246,6 +323,10 @@ class ClassifierService:
             if attention_maps is not None:
                 prediction["attention_map"] = (
                     attention_maps[index].detach().cpu().numpy()
+                )
+            if gradcam_maps is not None:
+                prediction["gradcam_map"] = (
+                    gradcam_maps[index].detach().cpu().numpy()
                 )
             predictions.append(prediction)
         return predictions

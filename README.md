@@ -4,7 +4,7 @@ This project provides an experimental research and demonstration system for anal
 
 The project does not replace professional medical diagnosis, radiological assessment, or consultation with a qualified healthcare provider. Any prediction produced by this system is for research and demonstration purposes only.
 
-![Project demonstration](1215.gif)
+![Project demonstration](1217.gif)
 
 ## Overview
 
@@ -14,7 +14,8 @@ The inference pipeline accepts a separate left-knee image and right-knee image. 
 2. KL grade classification from the knee X-ray.
 3. Knee-region reconstruction from a masked or damaged image representation.
 4. Residual heatmap generation to highlight differences between the original and reconstructed images.
-5. Probability and visual-result presentation through Streamlit or FastAPI.
+5. ViT Grad-CAM visualization for exploring image regions that influenced the predicted KL grade.
+6. Probability and visual-result presentation through Streamlit or FastAPI.
 
 Clinical metadata is accepted by the API as optional contextual information, but it is not currently used as input to any image model.
 
@@ -75,6 +76,7 @@ cd src
 streamlit run streamlit_app.py
 ```
 Open the local URL printed by Streamlit.
+To view the optional Grad-CAM overlay, select **Generate Grad-CAM** before clicking **Analyze both knees**; then choose **Grad-CAM** in the view selector.
 
 ## Limitations
 
@@ -83,6 +85,7 @@ Open the local URL printed by Streamlit.
 - Model performance depends on image quality, positioning, acquisition equipment, and dataset representativeness.
 - Predictions may contain errors or biases.
 - Residual heatmaps are explanatory visualizations, not standalone pathology detectors.
+- Grad-CAM is an experimental visualization, not a validated explanation of model decisions or a pathology detector.
 - Clinical fields are not currently used by the image models.
 
 ## License

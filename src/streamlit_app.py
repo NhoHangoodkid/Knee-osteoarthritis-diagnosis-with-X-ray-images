@@ -14,6 +14,7 @@ import streamlit as st
 from backend.config.settings import BackendSettings
 from backend.imaging import (
     ImageInputError,
+    build_activation_overlay,
     build_residual_heatmap,
     decode_xray,
 )
@@ -28,7 +29,8 @@ st.set_page_config(
 VIEW_HEATMAP = "Heatmap"
 VIEW_ORIGINAL = "Original"
 VIEW_RECON = "Reconstruction"
-VIEW_OPTIONS = [VIEW_HEATMAP, VIEW_ORIGINAL, VIEW_RECON]
+VIEW_GRADCAM = "Grad-CAM"
+VIEW_OPTIONS = [VIEW_HEATMAP, VIEW_ORIGINAL, VIEW_RECON, VIEW_GRADCAM]
 HEATMAP_SENSITIVITY = 1
 DEMO_IMAGES = {
     "left": ("Data/test/3/9012867L.png", "KL3 ref"),
@@ -505,8 +507,8 @@ def decode_xray_cached(image_bytes: bytes, max_pixels: int):
 
 
 def build_view_cache(result: dict) -> dict[str, Any]:
-    """Precompute all three display modes once per analysis run."""
-    return {
+    """Precompute the available display modes once per analysis run."""
+    views = {
         VIEW_HEATMAP: build_residual_heatmap(
             result["original"],
             result["reconstructed"],
@@ -516,6 +518,12 @@ def build_view_cache(result: dict) -> dict[str, Any]:
         VIEW_ORIGINAL: result["original"],
         VIEW_RECON: result["reconstructed"],
     }
+    if "gradcam_map" in result:
+        views[VIEW_GRADCAM] = build_activation_overlay(
+            result["original"],
+            result["gradcam_map"],
+        )
+    return views
 
 
 def image_identity(image_bytes: bytes | None) -> int | None:
@@ -698,9 +706,20 @@ if right_header is not None:
 with inspector_rail:
     with st.container(key="inspector_controls"):
         st.markdown('<div class="rail-kicker">Viewport &amp; Analysis</div>', unsafe_allow_html=True)
+        generate_gradcam = st.checkbox(
+            "Generate Grad-CAM",
+            value=False,
+            disabled=not both_loaded,
+            key="generate_gradcam",
+        )
+        has_gradcam = has_results and all(
+            VIEW_GRADCAM in result["views"]
+            for result in stored_results["results"]
+        )
+        view_options = VIEW_OPTIONS if has_gradcam else VIEW_OPTIONS[:-1]
         view_mode = st.segmented_control(
             "View mode",
-            VIEW_OPTIONS,
+            view_options,
             default=VIEW_HEATMAP,
             format_func=lambda opt: "Recon" if opt == VIEW_RECON else opt,
             disabled=not has_results,
@@ -716,7 +735,9 @@ with inspector_rail:
         )
 
         processing_slot = st.empty()
-        if has_results:
+        if has_results and generate_gradcam and not has_gradcam:
+            hint_text = "Click <b>Analyze both knees</b> again to generate Grad-CAM."
+        elif has_results:
             hint_text = f"Active view: <b>{view_mode}</b>"
         elif not both_loaded:
             hint_text = "Upload one X-ray per knee."
@@ -748,7 +769,8 @@ with inspector_rail:
         st.markdown(f'<div class="kl-legend">{legend_items}</div>', unsafe_allow_html=True)
 
     st.markdown(
-        '<div class="disclaimer">Research decision-support demo only. Not a clinical diagnosis.</div>',
+        '<div class="disclaimer">Research decision-support demo only. Not a clinical diagnosis. '
+        "Grad-CAM is experimental and not a validated explanation.</div>",
         unsafe_allow_html=True,
     )
 
@@ -758,7 +780,11 @@ if analyze_clicked and both_loaded:
         unsafe_allow_html=True,
     )
     pipeline = load_pipeline()
-    raw_results = pipeline.predict_pair_raw(left_bytes, right_bytes)
+    raw_results = pipeline.predict_pair_raw(
+        left_bytes,
+        right_bytes,
+        include_gradcam=generate_gradcam,
+    )
     results = [
         {
             "predicted_kl_grade": item["predicted_kl_grade"],
@@ -775,7 +801,10 @@ if has_results:
     for result, slot in zip(results, (left_slot, right_slot)):
         if slot is None:
             continue
-        slot.image(result["views"][view_mode], width="stretch")
+        slot.image(
+            result["views"].get(view_mode, result["views"][VIEW_HEATMAP]),
+            width="stretch",
+        )
 else:
     if left_slot is not None and left_preview is not None:
         left_slot.image(left_preview, width="stretch")

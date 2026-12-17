@@ -67,7 +67,13 @@ class KneeInferencePipeline:
         )
         self._inference_lock = Lock()
 
-    def _run_pair_models(self, left_bytes, right_bytes, include_attention=False):
+    def _run_pair_models(
+        self,
+        left_bytes,
+        right_bytes,
+        include_attention=False,
+        include_gradcam=False,
+    ):
         """Decode both knees and run classifier, segmentation, and reconstruction in one batch."""
         # Decode before taking the inference lock so requests can prepare inputs concurrently.
         images = [
@@ -80,6 +86,7 @@ class KneeInferencePipeline:
             classifications = self.classifier.predict_pair(
                 images,
                 include_attention=include_attention,
+                include_gradcam=include_gradcam,
             )
             masks = self.segmentation.create_pair_masks(images)
             reconstructions = self.reconstruction.reconstruct_pair(
@@ -88,28 +95,32 @@ class KneeInferencePipeline:
             )
         return images, classifications, masks, reconstructions
 
-    def predict_pair_raw(self, left_bytes, right_bytes):
+    def predict_pair_raw(self, left_bytes, right_bytes, include_gradcam=False):
         """Run batched bilateral inference and return full-resolution arrays without preview encoding."""
         images, classifications, masks, reconstructions = self._run_pair_models(
             left_bytes,
             right_bytes,
             include_attention=False,
+            include_gradcam=include_gradcam,
         )
-        return [
-            {
+        results = []
+        for image, classification, image_masks, reconstruction in zip(
+            images,
+            classifications,
+            masks,
+            reconstructions,
+        ):
+            result = {
                 "original": image.rgb,
                 "reconstructed": reconstruction,
                 "roi_mask": image_masks["roi"],
                 "predicted_kl_grade": classification["predicted_kl_grade"],
                 "probabilities": classification["probabilities"],
             }
-            for image, classification, image_masks, reconstruction in zip(
-                images,
-                classifications,
-                masks,
-                reconstructions,
-            )
-        ]
+            if include_gradcam:
+                result["gradcam_map"] = classification["gradcam_map"]
+            results.append(result)
+        return results
 
     def predict_pair(
         self,
